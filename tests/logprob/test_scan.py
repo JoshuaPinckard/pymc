@@ -590,3 +590,135 @@ def test_generative_graph_unchanged():
 
     after = xs.dprint(file="str")
     assert before == after
+
+
+def test_scan_unvalued_unused_stochastic_output():
+    """Regression test for #6909: unused unvalued stochastic scan outputs."""
+    import pymc as pm
+
+    from pymc.pytensorf import collect_default_updates
+
+    steps = 4
+
+    def ar_dist1(rho, sigma, size):
+        def ar_step(x_tm1, rho, sigma):
+            eps_t = pm.Normal.dist(sigma=sigma)
+            mu = x_tm1 * rho
+            x = mu + eps_t
+            return x, collect_default_updates([x])
+
+        ar_innov, _ = pytensor.scan(
+            fn=ar_step,
+            outputs_info=[{"initial": pt.zeros(()), "taps": [-1]}],
+            non_sequences=[rho, sigma],
+            n_steps=steps,
+            strict=True,
+        )
+        return ar_innov
+
+    def ar_dist2(rho, sigma, size):
+        def ar_step(x_tm1, rho, sigma):
+            eps_t = pm.Normal.dist(sigma=sigma)
+            mu = x_tm1 * rho
+            x = mu + eps_t
+            return [x, eps_t], collect_default_updates([x])
+
+        [ar_innov, _], _ = pytensor.scan(
+            fn=ar_step,
+            outputs_info=[{"initial": pt.zeros(()), "taps": [-1]}, None],
+            non_sequences=[rho, sigma],
+            n_steps=steps,
+            strict=True,
+        )
+        return ar_innov
+
+    with pm.Model() as m:
+        rho = pm.Normal("rho", 0.0, 1.0)
+        sigma = pm.HalfNormal("sigma", 1.0)
+        observed = np.arange(steps, dtype=float)
+
+        pm.CustomDist("ar_dist1", rho, sigma, dist=ar_dist1, observed=observed)
+        pm.CustomDist("ar_dist2", rho, sigma, dist=ar_dist2, observed=observed)
+
+    logp_terms = m.logp(sum=False)
+    assert_no_rvs(logp_terms)
+    fn = m.compile_logp(sum=False)
+    point = {"rho": 0.1, "sigma_log__": np.log(0.1)}
+    _, _, logp1, logp2 = fn(point)
+    np.testing.assert_allclose(logp1, logp2)
+
+
+@pytest.mark.parametrize("unused_first", [False, True])
+def test_scan_unvalued_independent_unused_stochastic_output(unused_first):
+    """Unused independent stochastic scan outputs (with own RNG or recurrence) are pruned."""
+    rng1 = pytensor.shared(np.random.default_rng(1))
+    rng2 = pytensor.shared(np.random.default_rng(2))
+
+    def step(s0_tm1, s1_tm1, rng1, rng2):
+        if unused_first:
+            u_tm1, x_tm1 = s0_tm1, s1_tm1
+        else:
+            x_tm1, u_tm1 = s0_tm1, s1_tm1
+        next_rng1, x = pt.random.normal(x_tm1, 1.0, rng=rng1).owner.outputs
+        next_rng2, u = pt.random.normal(u_tm1, 1.0, rng=rng2).owner.outputs
+        if unused_first:
+            return u, x, next_rng1, next_rng2
+        return x, u, next_rng1, next_rng2
+
+    outs = pytensor.scan(
+        fn=step,
+        outputs_info=[pt.zeros(()), pt.zeros(()), rng1, rng2],
+        n_steps=5,
+        strict=True,
+        return_updates=False,
+    )
+    xs = outs[1] if unused_first else outs[0]
+    xs_vv = xs.clone(name="xs_vv")
+    xs_logp = logp(xs, xs_vv)
+    assert_no_rvs(xs_logp)
+
+    fn = pytensor.function([xs_vv], xs_logp)
+    test_val = np.array([0.2, -0.5, 1.1, 0.3, -0.8])
+    expected = stats.norm.logpdf(test_val, [0.0, *test_val[:-1]], 1.0)
+    np.testing.assert_allclose(fn(test_val), expected)
+
+
+def test_scan_unvalued_required_stochastic_output_raises_runtime_error():
+    """Required unvalued stochastic scan outputs fail cleanly instead of AssertionError."""
+    rng = pytensor.shared(np.random.default_rng(0))
+
+    # Case 1: unvalued stochastic recurrent state referenced by the valued output
+    def recurrent_step(x_tm1, eps_tm1, rng):
+        next_rng, eps_t = pt.random.normal(0.0, 1.0, rng=rng).owner.outputs
+        x_t = 0.5 * x_tm1 + eps_tm1 + eps_t
+        return x_t, eps_t, next_rng
+
+    xs, _eps, _ = pytensor.scan(
+        fn=recurrent_step,
+        outputs_info=[pt.zeros(()), pt.zeros(()), rng],
+        n_steps=4,
+        strict=True,
+        return_updates=False,
+    )
+    xs_vv = xs.clone(name="xs_vv")
+    with pytest.raises(RuntimeError, match="could not be derived"):
+        conditional_logp({xs: xs_vv})
+
+    # Case 2: unvalued stochastic output used by another valued RV outside the scan
+    def outer_used_step(x_tm1, rng):
+        next_rng, eps_t = pt.random.normal(0.0, 1.0, rng=rng).owner.outputs
+        x_t = 0.5 * x_tm1 + eps_t
+        return x_t, eps_t, next_rng
+
+    xs2, eps2, _ = pytensor.scan(
+        fn=outer_used_step,
+        outputs_info=[pt.zeros(()), None, rng],
+        n_steps=4,
+        strict=True,
+        return_updates=False,
+    )
+    z = pt.random.normal(eps2, 1.0)
+    xs2_vv = xs2.clone(name="xs2_vv")
+    z_vv = z.clone(name="z_vv")
+    with pytest.raises(RuntimeError, match="could not be derived"):
+        conditional_logp({xs2: xs2_vv, z: z_vv})

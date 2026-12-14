@@ -42,9 +42,10 @@ import numpy as np
 import pytensor.tensor as pt
 
 from pytensor.graph.fg import FunctionGraph
-from pytensor.graph.rewriting.basic import node_rewriter
+from pytensor.graph.rewriting.basic import dfs_rewriter, node_rewriter
+from pytensor.graph.traversal import walk
 from pytensor.scan.op import Scan
-from pytensor.scan.rewriting import scan_eqopt1, scan_eqopt2
+from pytensor.scan.rewriting import scan_eqopt1, scan_eqopt2, scan_remove_unused
 from pytensor.scan.utils import ScanArgs
 from pytensor.tensor.basic import AllocEmpty
 from pytensor.tensor.random.type import RandomType
@@ -457,7 +458,10 @@ def find_measurable_scans(fgraph, node):
     inner_fgraph = construct_ir_fgraph({rv: rv.type() for rv in inner_rvs})
     remove_valued_rvs(inner_fgraph)
     inner_rvs = list(inner_fgraph.outputs)
-    if not all(isinstance(new_out.owner.op, MeasurableOp) for new_out in inner_rvs):
+    if not all(
+        new_out.owner is not None and isinstance(new_out.owner.op, MeasurableOp)
+        for new_out in inner_rvs
+    ):
         return None
 
     # Create MeasurableScan with new inner outs
@@ -466,14 +470,41 @@ def find_measurable_scans(fgraph, node):
     # We need to replace references of original out1 by the new MeasurableExp(normal())
     inner_rvs_replacements = []
     for idx, new_inner_rv in zip(valued_output_idxs, inner_rvs, strict=True):
-        old_inner_rv = inner_outs[idx]
-        inner_outs[idx] = new_inner_rv
+        inner_idx = mapping[idx][-1]
+        old_inner_rv = inner_outs[inner_idx]
+        inner_outs[inner_idx] = new_inner_rv
         inner_rvs_replacements.append((old_inner_rv, new_inner_rv))
     temp_fgraph = FunctionGraph(
         outputs=inner_outs + [a for a, _ in inner_rvs_replacements],
         clone=False,
     )
     toposort_replace(temp_fgraph, inner_rvs_replacements)
+    inner_outs = list(temp_fgraph.outputs[: len(inner_outs)])
+
+    # If any surviving unvalued output still depends on an unvalued measurable
+    # op (outside the valued inner RVs), logprob_scan cannot derive a valid
+    # logp for this Scan.
+    valued_output_idx_set = set(valued_output_idxs)
+    valued_inner_rv_set = set(inner_rvs)
+    unvalued_inner_outs = [
+        inner_outs[mapping[idx][-1]]
+        for idx, out in enumerate(node.outputs)
+        if idx not in valued_output_idx_set and not isinstance(out.type, RandomType)
+    ]
+
+    def _expand_non_valued(var):
+        if var in valued_inner_rv_set or var.owner is None:
+            return []
+        return var.owner.inputs
+
+    if any(
+        var not in valued_inner_rv_set
+        and var.owner is not None
+        and isinstance(var.owner.op, MeasurableOp)
+        for var in walk(unvalued_inner_outs, expand=_expand_non_valued, bfs=False)
+    ):
+        return None
+
     op = MeasurableScan(inner_inps, inner_outs, node.op.info, mode=copy(node.op.mode))
     new_outs = op.make_node(*node.inputs).outputs
 
@@ -496,6 +527,16 @@ measurable_ir_rewrites_db.register(
     find_measurable_scans,
     "basic",
     "scan",
+)
+
+# Remove unused Scan outputs before `find_measurable_scans` so unvalued,
+# clientless stochastic outputs do not interfere with logprob derivation.
+logprob_rewrites_db.register(
+    "scan_remove_unused",
+    dfs_rewriter(scan_remove_unused, ignore_newtrees=True),
+    "basic",
+    "scan",
+    position=1.5,
 )
 
 # Add scan canonicalizations that aren't in the canonicalization DB
